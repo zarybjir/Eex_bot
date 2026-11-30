@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+data/*.sqlite-journal
+data/*.sqlite-wal
+data/*.sqlite-shm
