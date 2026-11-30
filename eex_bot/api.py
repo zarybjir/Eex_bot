@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +35,34 @@ class Instrument:
     area: str  # např. "THE"
     product: str  # "EGSI"
     product_specific: str  # Day / Weekend / Week / Month
+
+
+@dataclass(frozen=True)
+class FuturesSeries:
+    short_code: str  # kód série, např. "G0BM"
+    area: str  # "THE" / "CZVTP"
+    product: str  # "Physical"
+    maturity_type: str  # Month / Quarter / Season / Year
+
+
+@dataclass(frozen=True)
+class FuturesContract:
+    short_code: str
+    maturity: str  # konkrétní kontrakt, např. "202612"
+    label: str  # čitelný popis, např. "Dec-26", "Q1-27", "CAL-27"
+
+
+@dataclass(frozen=True)
+class FuturesRow:
+    short_code: str
+    maturity: str
+    trade_date: str  # ISO datum obchodování (EoD)
+    settlement_price: float | None
+    volume: float | None  # obchodovaný objem
+    open_interest: float | None  # gross open interest (loty)
+    open_interest_mwh: float | None  # gross open interest (MWh)
+    currency: str | None
+    unit: str | None
 
 
 @dataclass(frozen=True)
@@ -120,6 +148,79 @@ class EexClient:
         url = MARKET_DATA_URL + "/table-data?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
         obj = self._request(url)
         return parse_table_data(obj)
+
+    def _contracts_on_day(self, series: FuturesSeries, on_day: date) -> list[FuturesContract]:
+        params = {
+            "commodity": "NATGAS",
+            "pricing": "F",
+            "area": series.area,
+            "product": series.product,
+            "startDate": on_day.isoformat(),
+            "endDate": on_day.isoformat(),
+            "shortCode": series.short_code,
+        }
+        url = MARKET_DATA_URL + "/table-data-contract-view?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        obj = self._request(url)
+        header = obj.get("header") or []
+        out: dict[str, FuturesContract] = {}
+        for raw in obj.get("data") or []:
+            r = dict(zip(header, raw))
+            mat = r.get("maturity")
+            if mat is None:
+                continue
+            out[str(mat)] = FuturesContract(series.short_code, str(mat), r.get("contract") or str(mat))
+        return sorted(out.values(), key=lambda c: c.maturity)
+
+    def list_futures_contracts(self, series: FuturesSeries, on_day: date, lookback: int = 7) -> list[FuturesContract]:
+        """Vrátí kotované kontrakty série; o víkendech/svátcích hledá poslední obchodní den."""
+        for back in range(lookback + 1):
+            contracts = self._contracts_on_day(series, on_day - timedelta(days=back))
+            if contracts:
+                return contracts
+        return []
+
+    def fetch_futures_history(
+        self, series: FuturesSeries, contract: FuturesContract, start: date, end: date
+    ) -> list[FuturesRow]:
+        """Stáhne EoD historii jednoho kontraktu (maturity) v intervalu <start, end>."""
+        params = {
+            "shortCode": series.short_code,
+            "commodity": "NATGAS",
+            "pricing": "F",
+            "area": series.area,
+            "product": series.product,
+            "maturity": contract.maturity,
+            "startDate": start.isoformat(),
+            "endDate": end.isoformat(),
+            "maturityType": series.maturity_type,
+            "isRolling": "false",
+        }
+        url = MARKET_DATA_URL + "/table-data?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        obj = self._request(url)
+        return parse_futures_table(obj)
+
+
+def parse_futures_table(obj: dict) -> list[FuturesRow]:
+    header = obj.get("header") or []
+    currency = obj.get("currency")
+    unit = obj.get("uOM")
+    rows = []
+    for raw in obj.get("data") or []:
+        r = dict(zip(header, raw))
+        if not r.get("tradeDate") or r.get("maturityDate") is None:
+            continue
+        rows.append(FuturesRow(
+            short_code=r["shortCode"],
+            maturity=str(r["maturityDate"]),
+            trade_date=r["tradeDate"],
+            settlement_price=r.get("settlPx"),
+            volume=r.get("totVolTrdd"),
+            open_interest=r.get("grossOpenInt"),
+            open_interest_mwh=r.get("grossOpenIntSz"),
+            currency=currency,
+            unit=unit,
+        ))
+    return rows
 
 
 def parse_table_data(obj: dict) -> list[PriceRow]:

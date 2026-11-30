@@ -9,7 +9,7 @@ import sys
 
 from .api import EexClient
 from .db import Database
-from .sync import DEFAULT_HISTORY_DAYS, run_sync
+from .sync import DEFAULT_HISTORY_DAYS, run_futures_sync, run_sync
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -18,7 +18,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="cesta k SQLite databázi (výchozí: data/eex.sqlite nebo EEX_DB_PATH)")
     parser.add_argument("--product", default="EGSI", help="produkt indexu (výchozí: EGSI)")
     parser.add_argument("--history-days", type=int, default=DEFAULT_HISTORY_DAYS,
-                        help="kolik dní zpět stáhnout pro instrument bez záznamu v databázi")
+                        help="kolik dní zpět stáhnout pro nový instrument/kontrakt bez záznamu v databázi")
+    parser.add_argument("--no-indices", action="store_true", help="přeskočit indexy EGSI")
+    parser.add_argument("--no-futures", action="store_true", help="přeskočit plynové futures")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -27,13 +29,22 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    client = EexClient()
+    failed: list[str] = []
     with Database(args.db) as db:
-        result = run_sync(EexClient(), db, product=args.product, history_days=args.history_days)
+        if not args.no_indices:
+            r = run_sync(client, db, product=args.product, history_days=args.history_days)
+            logging.info("Indexy %s: %d instrumentů, %d zapsaných řádků, %d chyb",
+                         args.product, r.instruments, r.rows_written, len(r.failed))
+            failed += r.failed
+        if not args.no_futures:
+            f = run_futures_sync(client, db, history_days=args.history_days)
+            logging.info("Futures (plyn): %d sérií, %d kontraktů, %d zapsaných řádků, %d chyb",
+                         f.series, f.contracts, f.rows_written, len(f.failed))
+            failed += f.failed
 
-    logging.info("Hotovo: %d instrumentů, %d zapsaných řádků, %d chyb",
-                 result.instruments, result.rows_written, len(result.failed))
-    if result.failed:
-        logging.error("Nestaženo: %s", ", ".join(result.failed))
+    if failed:
+        logging.error("Nestaženo: %s", ", ".join(failed))
         return 1
     return 0
 
